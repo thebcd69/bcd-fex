@@ -72,6 +72,32 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
   }
 }
 
+// madeira-bcd: smc-host-granule v1: the SMC trap in host pages (tools/patch-fex-ios-smc-host-granule.py).
+#ifdef FEX_IOS_HOST
+static bool SMCHostGranuleEnabled() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_SMC_HOST_GRANULE");
+    const bool On = Env && Env[0] == '1' && !Env[1];
+    if (On) {
+      LogMan::Msg::EFmt("[smc-granule] madeira-bcd MADEIRA_FEX_SMC_HOST_GRANULE=1: the SMC write trap is armed, lifted and "
+                        "invalidated per 16 KB host page");
+    }
+    return On;
+  }();
+  return Enabled;
+}
+static uint64_t SMCGranuleMask() {
+  return SMCHostGranuleEnabled() ? ~uint64_t {0x3FFF} : static_cast<uint64_t>(FEXCore::Utils::FEX_PAGE_MASK);
+}
+#else
+static uint64_t SMCGranuleMask() {
+  return FEXCore::Utils::FEX_PAGE_MASK;
+}
+#endif
+static uint64_t SMCGranuleSize() {
+  return ~SMCGranuleMask() + 1;
+}
+
 static bool ProtHasExec(ULONG Prot) {
   return (Prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 }
@@ -549,7 +575,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     {
       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
 
-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      // madeira-bcd: smc-host-granule v1: lifting the trap of one 4 KB page lifts it for its whole host page.
+      InvalidateIntervalInternalLocked(FaultAddress & SMCGranuleMask(), SMCGranuleSize());
 
       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
       ULONG TmpProt;
@@ -577,9 +604,12 @@ bool InvalidationTracker::IsHotSMCPage(uint64_t Address) const {
   if (!Used) {
     return false;
   }
-  const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  // madeira-bcd: smc-host-granule v1: a hot page keeps its whole host page writable, so the whole host page is hot.
+  const auto GranuleMask = SMCGranuleMask();
+  const auto Page = Address & GranuleMask;
   for (uint32_t i = 0; i < Used; ++i) {
-    if (HotPages[i].load(std::memory_order_acquire) == Page) {
+    const auto Hot = HotPages[i].load(std::memory_order_acquire);
+    if (Hot && (Hot & GranuleMask) == Page) {
       return true;
     }
   }
@@ -932,7 +962,11 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
 }
 
 bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
-  const auto End = Address + Size;
+  // madeira-bcd: smc-host-granule v1: the host protects 16 KB at a time; work on every host page the range touches.
+  const auto GranuleMask = SMCGranuleMask();
+  const auto End = (Address + Size + ~GranuleMask) & GranuleMask;
+  Address &= GranuleMask;
+  Size = End - Address;
   std::shared_lock Lock(IntervalsLock);
 
   if (SMCDetectionDisabled) {

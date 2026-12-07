@@ -153,6 +153,17 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
 
     HostFeatures.SupportsTSOImm9 = Has("LRCPC2", '1') && !(Override & FEXCore::Config::HostFeatures::DISABLELRCPC2);
     HostFeatures.SupportsAFP = (Override & FEXCore::Config::HostFeatures::ENABLEAFP) && !Has("AFP", '0');
+    // madeira-bcd: apple-features v1 (tools/patch-fex-ios-apple-features.py): features the probe confirms on this core.
+    {
+      const char* AppleOpt = getenv("MADEIRA_FEX_APPLE_FEATURES");
+      if (!(AppleOpt && AppleOpt[0] == '0' && !AppleOpt[1])) {
+        HostFeatures.SupportsCSSC = Has("CSSC", '1');
+        HostFeatures.SupportsFRINTTS = Has("FRINTTS", '1');
+        HostFeatures.SupportsRPRES = Has("RPRES", '1');
+      }
+      LogMan::Msg::IFmt("FEX: apple-features-v1 madeira-bcd CSSC={} FRINTTS={} RPRES={} (MADEIRA_FEX_APPLE_FEATURES=0 disables)",
+                        HostFeatures.SupportsCSSC, HostFeatures.SupportsFRINTTS, HostFeatures.SupportsRPRES);
+    }
     LogMan::Msg::IFmt("FEX: ml1231 iOS ARM64EC host features: LRCPC2={} AFP={} (probe {})", HostFeatures.SupportsTSOImm9,
                       HostFeatures.SupportsAFP, Probe ? Probe : "none");
   }

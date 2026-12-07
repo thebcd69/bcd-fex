@@ -1470,6 +1470,59 @@ static void IosMonoTryActivate(ContextImpl* CTX, FEXCore::Core::InternalThreadSt
 }
 #endif
 
+// madeira-bcd: spin-park v1 (tools/patch-fex-ios-spin-park.py): MADEIRA_FEX_PARK_RIP.
+#ifdef FEX_IOS_HOST
+namespace {
+struct SpinParkList {
+  uint64_t Rip[8];
+  int N;
+};
+const SpinParkList& SpinParkAddresses() {
+  static const SpinParkList List = [] {
+    SpinParkList L {};
+    const char* Env = getenv("MADEIRA_FEX_PARK_RIP");
+    while (Env && *Env && L.N < 8) {
+      char* End = nullptr;
+      const uint64_t V = strtoull(Env, &End, 16);
+      if (End == Env) {
+        break;
+      }
+      if (V) {
+        L.Rip[L.N++] = V;
+      }
+      if (*End != ',' && *End != ';') {
+        break;
+      }
+      Env = End + 1;
+    }
+    if (L.N) {
+      LogMan::Msg::EFmt("[spin-park] madeira-bcd MADEIRA_FEX_PARK_RIP: {} address(es); threads starting there run in the background "
+                        "state",
+                        L.N);
+    }
+    return L;
+  }();
+  return List;
+}
+void SpinParkSelf(uint64_t GuestRIP) {
+  register uint64_t X0 asm("x0") = 3;      // PRIO_DARWIN_THREAD
+  register uint64_t X1 asm("x1") = 0;      // this thread
+  register uint64_t X2 asm("x2") = 0x1000; // PRIO_DARWIN_BG
+  register uint64_t X16 asm("x16") = 96;   // SYS_setpriority
+  uint64_t Failed;
+  asm volatile("mov x9, x18\n"
+               "svc #0x80\n"
+               "cset %[F], cs\n"
+               "mov x18, x9\n"
+               : "+r"(X0), "+r"(X1), "+r"(X2), "+r"(X16), [F] "=r"(Failed)
+               :
+               : "x9", "x17", "memory", "cc");
+  LogMan::Msg::EFmt("[spin-park] thread starting at {:#x}: background state {}", GuestRIP,
+                    Failed ? fextl::fmt::format("REFUSED (errno {})", X0) : fextl::string("on"));
+}
+} // namespace
+#endif
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
@@ -1484,6 +1537,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   auto Thread = Frame->Thread;
   FEXCORE_PROFILE_SCOPED("CompileBlock");
+#ifdef FEX_IOS_HOST
+  // madeira-bcd: spin-park v1: a thread's first block is compiled (or found) on that thread, through its own lookup cache.
+  if (const auto& Park = SpinParkAddresses(); Park.N) {
+    for (int i = 0; i < Park.N; ++i) {
+      if (Park.Rip[i] == GuestRIP) {
+        SpinParkSelf(GuestRIP);
+        break;
+      }
+    }
+  }
+#endif
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
 #ifdef FEX_IOS_HOST
